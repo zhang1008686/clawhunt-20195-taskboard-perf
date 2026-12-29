@@ -19,3 +19,6 @@ starter/web/dist/
 .vscode/
 
 *.tsbuildinfo
+
+# verifier runtime artifacts
+verifier/_*

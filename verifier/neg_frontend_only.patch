@@ -1,0 +1,252 @@
+diff --git a/starter/web/src/App.tsx b/starter/web/src/App.tsx
+index 6e578cd..61ee86a 100644
+--- a/starter/web/src/App.tsx
++++ b/starter/web/src/App.tsx
+@@ -1,9 +1,11 @@
+-import { FormEvent, useMemo, useState } from "react";
++import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useVirtualizer } from "@tanstack/react-virtual";
+ import { fetchStats, fetchTags, fetchTasks, TaskFilters, TaskItem, updateTaskStatus } from "./api";
+ 
+ const EMPTY_FILTERS: TaskFilters = { status: "", priority: "", tag: "", q: "" };
+ const STATUS_OPTIONS: Array<TaskItem["status"]> = ["todo", "in_progress", "blocked", "done"];
++const PAGE_SIZE = 50;
+ 
+ function formatDate(value: string | null): string {
+   if (!value) return "—";
+@@ -14,10 +16,13 @@ export default function App() {
+   const queryClient = useQueryClient();
+   const [draft, setDraft] = useState<TaskFilters>(EMPTY_FILTERS);
+   const [filters, setFilters] = useState<TaskFilters>(EMPTY_FILTERS);
++  const [page, setPage] = useState(1);
++  const tableWrapRef = useRef<HTMLDivElement>(null);
+ 
+   const tasksQuery = useQuery({
+-    queryKey: ["tasks", filters],
+-    queryFn: () => fetchTasks(filters, { page: 1, pageSize: 5000 }),
++    queryKey: ["tasks", filters, page],
++    queryFn: () => fetchTasks(filters, { page, pageSize: PAGE_SIZE }),
++    placeholderData: (previous) => previous,
+   });
+   const statsQuery = useQuery({ queryKey: ["stats"], queryFn: fetchStats });
+   const tagsQuery = useQuery({ queryKey: ["tags"], queryFn: fetchTags });
+@@ -32,19 +37,38 @@ export default function App() {
+   });
+ 
+   const tasks = tasksQuery.data?.items ?? [];
++  const total = tasksQuery.data?.total ?? 0;
++  const totalPages = tasksQuery.data?.total_pages ?? 1;
+   const summary = useMemo(
+-    () => `${tasksQuery.data?.total ?? 0} tasks · ${tasks.length} rows loaded on this page`,
+-    [tasksQuery.data, tasks.length],
++    () => `${total} tasks · page ${page} / ${totalPages} · ${tasks.length} rows on this page`,
++    [total, page, totalPages, tasks.length],
+   );
+ 
++  const rowVirtualizer = useVirtualizer({
++    count: tasks.length,
++    getScrollElement: () => tableWrapRef.current,
++    estimateSize: () => 68,
++    overscan: 6,
++  });
++
++  useEffect(() => {
++    tableWrapRef.current?.scrollTo({ top: 0 });
++  }, [page, filters]);
++
+   function applyFilters(event: FormEvent) {
+     event.preventDefault();
++    setPage(1);
+     setFilters({ ...draft });
+   }
+ 
+   function clearFilters() {
+     setDraft(EMPTY_FILTERS);
+     setFilters(EMPTY_FILTERS);
++    setPage(1);
++  }
++
++  function goToPage(next: number) {
++    setPage(Math.min(totalPages, Math.max(1, next)));
+   }
+ 
+   return (
+@@ -124,60 +148,73 @@ export default function App() {
+           {tasksQuery.isFetching ? <span className="pulse">Refreshing…</span> : null}
+         </div>
+ 
+-        {tasksQuery.isLoading ? <p className="state">Loading tasks…</p> : null}
+         {tasksQuery.isError ? <p className="state error">Could not load tasks.</p> : null}
+ 
+-        {!tasksQuery.isLoading && !tasksQuery.isError ? (
+-          <div className="table-wrap" data-testid="table-wrap">
+-            <table data-testid="task-table">
+-              <thead>
+-                <tr>
+-                  <th>Task</th>
+-                  <th>Status</th>
+-                  <th>Priority</th>
+-                  <th>Assignee</th>
+-                  <th>Tags</th>
+-                  <th>Created</th>
+-                </tr>
+-              </thead>
+-              <tbody>
+-                {tasks.map((task) => (
+-                  <tr key={task.id} data-task-row data-task-id={task.id}>
+-                    <td>
+-                      <div className="task-title">{task.title}</div>
+-                      <div className="task-meta">#{task.id} · due {formatDate(task.due_at)}</div>
+-                    </td>
+-                    <td>
+-                      <select
+-                        aria-label={`status-${task.id}`}
+-                        value={task.status}
+-                        disabled={statusMutation.isPending}
+-                        onChange={(event) =>
+-                          statusMutation.mutate({
+-                            id: task.id,
+-                            status: event.target.value as TaskItem["status"],
+-                          })
+-                        }
+-                      >
+-                        {STATUS_OPTIONS.map((value) => <option key={value} value={value}>{value}</option>)}
+-                      </select>
+-                    </td>
+-                    <td><span className={`pill priority-${task.priority}`}>{task.priority}</span></td>
+-                    <td>{task.assignee?.name ?? "Unassigned"}</td>
+-                    <td>
+-                      <div className="tag-row">
+-                        {task.tags.map((tag) => (
+-                          <span className="tag" key={tag.id} style={{ borderColor: tag.color }}>{tag.name}</span>
+-                        ))}
+-                      </div>
+-                    </td>
+-                    <td>{formatDate(task.created_at)}</td>
+-                  </tr>
+-                ))}
+-              </tbody>
+-            </table>
++        <div className="table-wrap" data-testid="table-wrap" ref={tableWrapRef}>
++          <div className="table-head table-grid" role="row">
++            <span>Task</span>
++            <span>Status</span>
++            <span>Priority</span>
++            <span>Assignee</span>
++            <span>Tags</span>
++            <span>Created</span>
+           </div>
+-        ) : null}
++          {tasksQuery.isLoading ? <p className="state">Loading tasks…</p> : null}
++          <div className="table-body" style={{ height: `${rowVirtualizer.getTotalSize()}px` }}>
++            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
++              const task = tasks[virtualRow.index];
++              if (!task) return null;
++              return (
++                <div
++                  key={task.id}
++                  className="task-row table-grid"
++                  role="row"
++                  data-task-row
++                  data-task-id={task.id}
++                  style={{ height: `${virtualRow.size}px`, transform: `translateY(${virtualRow.start}px)` }}
++                >
++                  <div className="cell-task">
++                    <div className="task-title">{task.title}</div>
++                    <div className="task-meta">#{task.id} · due {formatDate(task.due_at)}</div>
++                  </div>
++                  <div>
++                    <select
++                      aria-label={`status-${task.id}`}
++                      value={task.status}
++                      disabled={statusMutation.isPending}
++                      onChange={(event) =>
++                        statusMutation.mutate({
++                          id: task.id,
++                          status: event.target.value as TaskItem["status"],
++                        })
++                      }
++                    >
++                      {STATUS_OPTIONS.map((value) => <option key={value} value={value}>{value}</option>)}
++                    </select>
++                  </div>
++                  <div><span className={`pill priority-${task.priority}`}>{task.priority}</span></div>
++                  <div className="truncate">{task.assignee?.name ?? "Unassigned"}</div>
++                  <div className="tag-row">
++                    {task.tags.map((tag) => (
++                      <span className="tag" key={tag.id} style={{ borderColor: tag.color }}>{tag.name}</span>
++                    ))}
++                  </div>
++                  <div>{formatDate(task.created_at)}</div>
++                </div>
++              );
++            })}
++          </div>
++        </div>
++
++        <div className="pager">
++          <span data-testid="page-info">Page {page} of {totalPages}</span>
++          <div className="pager-buttons">
++            <button type="button" className="ghost" data-testid="page-first" disabled={page <= 1} onClick={() => goToPage(1)}>First</button>
++            <button type="button" className="ghost" data-testid="page-prev" disabled={page <= 1} onClick={() => goToPage(page - 1)}>Previous</button>
++            <button type="button" data-testid="page-next" disabled={page >= totalPages} onClick={() => goToPage(page + 1)}>Next</button>
++            <button type="button" data-testid="page-last" disabled={page >= totalPages} onClick={() => goToPage(totalPages)}>Last</button>
++          </div>
++        </div>
+       </section>
+     </main>
+   );
+diff --git a/starter/web/src/styles.css b/starter/web/src/styles.css
+index faa426c..e5a0329 100644
+--- a/starter/web/src/styles.css
++++ b/starter/web/src/styles.css
+@@ -25,7 +25,7 @@ h1 { margin: 0; font-size: 38px; line-height: 1.05; letter-spacing: -.03em; }
+ .filter-actions { display: flex; gap: 8px; }
+ button { height: 38px; padding: 0 15px; border: 0; border-radius: 9px; background: #0f172a; color: #fff; font-weight: 650; cursor: pointer; }
+ button.ghost { background: #e2e8f0; color: #334155; }
+-button:disabled { opacity: .55; cursor: wait; }
++button:disabled { opacity: .45; cursor: not-allowed; }
+ 
+ .panel { background: #fff; border: 1px solid #dbe4ee; border-radius: 16px; overflow: hidden; }
+ .panel-head { display: flex; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid #e2e8f0; font-size: 13px; color: #475569; }
+@@ -33,17 +33,17 @@ button:disabled { opacity: .55; cursor: wait; }
+ .pulse { color: #2563eb; }
+ .state { padding: 32px 18px; color: #64748b; }
+ .state.error { color: #b91c1c; }
+-.table-wrap { max-height: 640px; overflow: auto; }
+-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+-th { position: sticky; top: 0; z-index: 1; background: #f8fafc; color: #64748b; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; text-align: left; padding: 10px 12px; border-bottom: 1px solid #e2e8f0; }
+-th:nth-child(1) { width: 34%; }
+-th:nth-child(2) { width: 12%; }
+-th:nth-child(3) { width: 10%; }
+-th:nth-child(4) { width: 14%; }
+-th:nth-child(5) { width: 18%; }
+-th:nth-child(6) { width: 12%; }
+-td { padding: 10px 12px; border-bottom: 1px solid #eef2f6; vertical-align: middle; font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+-td select { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; padding: 0 6px; font-size: 12px; }
++
++.table-wrap { max-height: 612px; overflow: auto; position: relative; }
++.table-grid { display: grid; grid-template-columns: 34% 12% 10% 14% 18% 12%; align-items: center; column-gap: 0; }
++.table-head { position: sticky; top: 0; z-index: 3; height: 42px; background: #f8fafc; color: #64748b; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid #e2e8f0; }
++.table-head span { padding: 0 12px; }
++.table-body { position: relative; width: 100%; }
++.task-row { position: absolute; top: 0; left: 0; width: 100%; border-bottom: 1px solid #eef2f6; font-size: 13px; overflow: hidden; }
++.task-row > div { padding: 0 12px; min-width: 0; overflow: hidden; }
++.cell-task { min-width: 0; }
++.task-row select { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; padding: 0 6px; font-size: 12px; }
++.truncate { white-space: nowrap; text-overflow: ellipsis; }
+ .task-title { font-weight: 650; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+ .task-meta { margin-top: 2px; font-size: 11px; color: #94a3b8; }
+ .pill { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #e2e8f0; }
+@@ -51,5 +51,9 @@ td select { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px; backgro
+ .priority-high { background: #ffedd5; color: #c2410c; }
+ .priority-medium { background: #e0f2fe; color: #0369a1; }
+ .priority-low { background: #dcfce7; color: #15803d; }
+-.tag-row { display: flex; gap: 5px; flex-wrap: wrap; }
++.tag-row { display: flex; gap: 5px; flex-wrap: nowrap; overflow: hidden; }
+ .tag { border-left: 2px solid; padding: 2px 6px; border-radius: 5px; background: #f1f5f9; font-size: 11px; color: #475569; white-space: nowrap; }
++
++.pager { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #475569; }
++.pager-buttons { display: flex; gap: 8px; }
++.pager-buttons button { height: 34px; padding: 0 12px; font-size: 13px; }

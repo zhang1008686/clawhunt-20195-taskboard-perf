@@ -1,0 +1,115 @@
+ClawHunt #20195 verification evidence
+====================================
+Recorded: 2026-12-30 (local, Windows)
+Python 3.13.14 | Node 22.23.4 | npm 10.9.9 | Playwright 1.49.1 (Edge channel)
+All commands were run from the delivery root unless noted.
+
+Baseline starter tests
+----------------------
+$ cd starter/api && ../../.venv/Scripts/python.exe -m pytest -q
+16 passed, 3 warnings in 3.57s
+exit 0
+
+Baseline full verifier
+----------------------
+$ bash verifier/run_all.sh
+exit 1
+API:
+  FAILED test_perf.py::test_page_query_count_budget
+  FAILED test_perf.py::test_filtered_page_query_count_budget
+  FAILED test_perf.py::test_query_count_does_not_grow_with_limit
+  FAILED test_perf.py::test_cursor_query_count_budget
+  4 failed, 11 passed, 3 warnings in 6.74s
+UI:
+  FAIL first_row_visible_under_1500ms: 3069ms
+  FAIL dom_rows_at_most_200: 5000 rendered row nodes
+  PASS summary_reports_5000_tasks: 5000 tasks · 5000 rows loaded on this page
+  PASS first_row_is_task_5000: first id=5000
+  FAIL pagination_control_present: page-info control is missing
+  FAIL ui_test_completed: pagination controls are missing; filter and last-page checks skipped
+  UI_CHECK_SUMMARY passed=2 failed=4
+VERIFIER_SUMMARY api_exit=1 ui_exit=1
+VERIFIER_RESULT=FAIL
+
+Baseline metrics
+----------------
+$ .venv/Scripts/python.exe verifier/measure.py --label baseline
+{"label": "baseline", "metrics": {
+  "limit_50":            {"samples": 15, "p50_ms": 53.33,  "p95_ms": 75.13,   "min_ms": 50.93,   "max_ms": 75.13,   "sql_per_request": 61,   "sql_all_equal": true, "response_bytes": 25686},
+  "limit_5000":          {"samples": 5,  "p50_ms": 1398.05,"p95_ms": 1428.35, "min_ms": 1383.01, "max_ms": 1428.35, "sql_per_request": 5011, "sql_all_equal": true, "response_bytes": 2552182},
+  "tag_filter_limit_50": {"samples": 8,  "p50_ms": 1222.42,"p95_ms": 1262.2,  "min_ms": 1198.8,  "max_ms": 1262.2,  "sql_per_request": 5003, "sql_all_equal": true, "response_bytes": 24781}
+}}
+exit 0
+
+Reference solution
+-------------------
+$ git apply solution/solution.patch
+$ bash verifier/run_all.sh
+exit 0
+API: 15 passed, 3 warnings in 1.44s
+UI:
+  PASS first_row_visible_under_1500ms: 129ms
+  PASS dom_rows_at_most_200: 15 rendered row nodes
+  PASS summary_reports_5000_tasks: 5000 tasks · page 1 / 100 · 50 rows on this page
+  PASS first_row_is_task_5000: first id=5000
+  PASS pagination_control_present: Page 1 of 100
+  PASS search_filter_returns_task_42: 1 row nodes
+  PASS last_page_reaches_task_1: Page 100 of 100; 15 row nodes
+  PASS no_page_errors: none
+  UI_CHECK_SUMMARY passed=8 failed=0
+VERIFIER_SUMMARY api_exit=0 ui_exit=0
+VERIFIER_RESULT=PASS
+
+$ .venv/Scripts/python.exe verifier/measure.py --label reference
+{"label": "reference", "metrics": {
+  "limit_50":            {"samples": 15, "p50_ms": 6.12,   "p95_ms": 7.58,    "min_ms": 4.96,   "max_ms": 7.58,    "sql_per_request": 4,   "sql_all_equal": true, "response_bytes": 25686},
+  "limit_5000":          {"samples": 5,  "p50_ms": 249.16, "p95_ms": 271.56,  "min_ms": 225.4,  "max_ms": 271.56,  "sql_per_request": 13,  "sql_all_equal": true, "response_bytes": 2552182},
+  "tag_filter_limit_50": {"samples": 8,  "p50_ms": 8.79,   "p95_ms": 10.31,   "min_ms": 7.68,   "max_ms": 10.31,   "sql_per_request": 4,   "sql_all_equal": true, "response_bytes": 24781}
+}}
+exit 0
+
+Alternative solution
+--------------------
+$ git checkout -- starter && git apply solution/alt_impl.patch
+$ bash verifier/run_all.sh
+exit 0
+API: 15 passed, 3 warnings in 1.48s
+UI:
+  PASS first_row_visible_under_1500ms: 190ms
+  PASS dom_rows_at_most_200: 100 rendered row nodes
+  PASS summary_reports_5000_tasks: 5000 tasks · page 1 / 50 · 100 rows on this page
+  PASS first_row_is_task_5000: first id=5000
+  PASS pagination_control_present: Page 1 of 50
+  PASS search_filter_returns_task_42: 1 row nodes
+  PASS last_page_reaches_task_1: Page 50 of 50; 100 row nodes
+  PASS no_page_errors: none
+  UI_CHECK_SUMMARY passed=8 failed=0
+VERIFIER_SUMMARY api_exit=0 ui_exit=0
+VERIFIER_RESULT=PASS
+
+$ .venv/Scripts/python.exe verifier/measure.py --label alt
+{"label": "alt", "metrics": {
+  "limit_50":            {"samples": 15, "p50_ms": 5.1,    "p95_ms": 6.17,    "min_ms": 4.57,   "max_ms": 6.17,    "sql_per_request": 3,   "sql_all_equal": true, "response_bytes": 25686},
+  "limit_5000":          {"samples": 5,  "p50_ms": 192.91, "p95_ms": 209.06,  "min_ms": 177.76, "max_ms": 209.06,  "sql_per_request": 3,   "sql_all_equal": true, "response_bytes": 2552182},
+  "tag_filter_limit_50": {"samples": 8,  "p50_ms": 7.17,   "p95_ms": 7.75,    "min_ms": 6.63,   "max_ms": 7.75,    "sql_per_request": 3,   "sql_all_equal": true, "response_bytes": 24781}
+}}
+exit 0
+
+Negative checks
+---------------
+$ bash verifier/run_negative.sh
+NEGATIVE frontend_only: CAUGHT (pytest exit 1)
+  4 failed, 11 passed, 3 warnings in 6.98s
+NEGATIVE fake_fast: CAUGHT (pytest exit 1)
+  8 failed, 7 passed, 3 warnings in 1.36s
+NEGATIVE_CHECKS passed=2 failed=0
+exit 0
+# frontend_only changes only starter/web; API SQL-count tests reject it.
+# fake_fast limits the scan to 50 tasks; functional pagination/contract tests reject it.
+
+Notes
+-----
+- SQL counts are deterministic (single-process TestClient, SQLAlchemy before_cursor_execute listener).
+- UI checks run against `vite preview` of the production build with a local 5,000-row SQLite seed.
+- P95 method: sorted samples, ceil(0.95*n)-1; 15 measured samples after 5 warmups for limit=50.
+- The summary above is transcribed from the local run outputs; the commands are reproducible with `run_all.sh`, `measure.py` and `run_negative.sh`.

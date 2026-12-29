@@ -1,0 +1,449 @@
+diff --git a/starter/api/app/database.py b/starter/api/app/database.py
+index aaf9c8f..e97a659 100644
+--- a/starter/api/app/database.py
++++ b/starter/api/app/database.py
+@@ -38,7 +38,19 @@ def get_db():
+         db.close()
+ 
+ 
++INDEX_STATEMENTS = (
++    "CREATE INDEX IF NOT EXISTS ix_tasks_created_id ON tasks (created_at, id)",
++    "CREATE INDEX IF NOT EXISTS ix_tasks_status_created_id ON tasks (status, created_at, id)",
++    "CREATE INDEX IF NOT EXISTS ix_tasks_priority_created_id ON tasks (priority, created_at, id)",
++    "CREATE INDEX IF NOT EXISTS ix_tasks_assignee_id ON tasks (assignee_id)",
++    "CREATE INDEX IF NOT EXISTS ix_task_tags_tag_id_task_id ON task_tags (tag_id, task_id)",
++)
++
++
+ def init_db() -> None:
+     import app.models  # noqa: F401
+ 
+     Base.metadata.create_all(bind=engine)
++    with engine.begin() as connection:
++        for statement in INDEX_STATEMENTS:
++            connection.exec_driver_sql(statement)
+diff --git a/starter/api/app/main.py b/starter/api/app/main.py
+index e919da0..c1c366a 100644
+--- a/starter/api/app/main.py
++++ b/starter/api/app/main.py
+@@ -7,8 +7,8 @@ from typing import Any
+ from fastapi import Depends, FastAPI, HTTPException, Query
+ from fastapi.middleware.cors import CORSMiddleware
+ from pydantic import BaseModel
+-from sqlalchemy import select
+-from sqlalchemy.orm import Session
++from sqlalchemy import and_, func, or_, select
++from sqlalchemy.orm import Session, selectinload
+ 
+ from app.cursor import decode_cursor, encode_cursor
+ from app.database import get_db, init_db
+@@ -44,24 +44,17 @@ def _validate_enum(name: str, value: str | None, allowed: list[str]) -> None:
+         raise HTTPException(status_code=422, detail=f"invalid {name}: {value}")
+ 
+ 
+-def _filter_and_sort(tasks: list[Task], status: str | None, priority: str | None, tag: str | None, q: str | None) -> list[Task]:
+-    rows = list(tasks)
++def _conditions(status: str | None, priority: str | None, tag: str | None, q: str | None):
++    conditions = []
+     if status is not None:
+-        rows = [task for task in rows if task.status == status]
++        conditions.append(Task.status == status)
+     if priority is not None:
+-        rows = [task for task in rows if task.priority == priority]
++        conditions.append(Task.priority == priority)
+     if tag is not None:
+-        needle = tag.lower()
+-        rows = [task for task in rows if any(item.name.lower() == needle for item in task.tags)]
++        conditions.append(Task.tags.any(Tag.name == tag))
+     if q:
+-        needle = q.lower()
+-        rows = [
+-            task
+-            for task in rows
+-            if needle in task.title.lower() or needle in (task.description or "").lower()
+-        ]
+-    rows.sort(key=lambda task: (task.created_at, task.id), reverse=True)
+-    return rows
++        conditions.append(or_(Task.title.ilike(f"%{q}%"), Task.description.ilike(f"%{q}%")))
++    return conditions
+ 
+ 
+ @app.get("/api/healthz")
+@@ -84,28 +77,36 @@ def list_tasks(
+     _validate_enum("status", status, STATUSES)
+     _validate_enum("priority", priority, PRIORITIES)
+     size = limit if limit is not None else page_size
++    conditions = _conditions(status, priority, tag, q)
++    total = db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+ 
+-    # Deliberate starter behaviour: read every row into memory and do the
+-    # filtering, sorting and counting in Python instead of in SQL.
+-    all_tasks = db.scalars(select(Task)).all()
+-    rows = _filter_and_sort(all_tasks, status, priority, tag, q)
+-    total = len(rows)
+-
++    query_conditions = list(conditions)
+     if cursor is not None:
+         try:
+             cursor_created, cursor_id = decode_cursor(cursor)
+         except ValueError as exc:
+             raise HTTPException(status_code=422, detail="invalid cursor") from exc
+-        rows = [
+-            task
+-            for task in rows
+-            if (task.created_at, task.id) < (cursor_created, cursor_id)
+-        ]
+-
+-    start = (page - 1) * size
+-    page_rows = rows[start : start + size]
++        query_conditions.append(
++            or_(
++                Task.created_at < cursor_created,
++                and_(Task.created_at == cursor_created, Task.id < cursor_id),
++            )
++        )
++        offset = 0
++    else:
++        offset = (page - 1) * size
++
++    statement = (
++        select(Task)
++        .where(*query_conditions)
++        .options(selectinload(Task.assignee), selectinload(Task.tags))
++        .order_by(Task.created_at.desc(), Task.id.desc())
++        .offset(offset)
++        .limit(size)
++    )
++    page_rows = list(db.scalars(statement).all())
+     items = [serialize_task(task) for task in page_rows]
+-    has_more = start + len(page_rows) < total
++    has_more = len(page_rows) == size and (offset + len(page_rows) < total)
+     total_pages = max(1, math.ceil(total / size))
+ 
+     return {
+@@ -121,7 +122,12 @@ def list_tasks(
+ 
+ @app.get("/api/tasks/{task_id}")
+ def get_task(task_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+-    task = db.get(Task, task_id)
++    statement = (
++        select(Task)
++        .where(Task.id == task_id)
++        .options(selectinload(Task.assignee), selectinload(Task.tags))
++    )
++    task = db.scalar(statement)
+     if task is None:
+         raise HTTPException(status_code=404, detail="task not found")
+     return serialize_task(task)
+@@ -143,13 +149,19 @@ def update_status(task_id: int, payload: StatusUpdate, db: Session = Depends(get
+ 
+ @app.get("/api/stats")
+ def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
+-    rows = db.scalars(select(Task)).all()
+     by_status = {name: 0 for name in STATUSES}
+     by_priority = {name: 0 for name in PRIORITIES}
+-    for task in rows:
+-        by_status[task.status] = by_status.get(task.status, 0) + 1
+-        by_priority[task.priority] = by_priority.get(task.priority, 0) + 1
+-    return {"total": len(rows), "by_status": by_status, "by_priority": by_priority}
++    status_rows = db.execute(select(Task.status, func.count()).group_by(Task.status)).all()
++    priority_rows = db.execute(select(Task.priority, func.count()).group_by(Task.priority)).all()
++    for name, count in status_rows:
++        by_status[name] = count
++    for name, count in priority_rows:
++        by_priority[name] = count
++    return {
++        "total": sum(by_status.values()),
++        "by_status": by_status,
++        "by_priority": by_priority,
++    }
+ 
+ 
+ @app.get("/api/tags")
+diff --git a/starter/api/app/models.py b/starter/api/app/models.py
+index 5eb5f8a..d6f38f2 100644
+--- a/starter/api/app/models.py
++++ b/starter/api/app/models.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ from datetime import datetime
+ 
+-from sqlalchemy import DateTime, ForeignKey, Integer, String, Table, Column
++from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Table, Column
+ from sqlalchemy.orm import Mapped, mapped_column, relationship
+ 
+ from app.database import Base
+@@ -12,6 +12,7 @@ task_tags = Table(
+     Base.metadata,
+     Column("task_id", Integer, ForeignKey("tasks.id", ondelete="CASCADE"), primary_key=True),
+     Column("tag_id", Integer, ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True),
++    Index("ix_task_tags_tag_id_task_id", "tag_id", "task_id"),
+ )
+ 
+ 
+@@ -31,6 +32,13 @@ class Tag(Base):
+ 
+ class Task(Base):
+     __tablename__ = "tasks"
++    __table_args__ = (
++        Index("ix_tasks_created_id", "created_at", "id"),
++        Index("ix_tasks_status_created_id", "status", "created_at", "id"),
++        Index("ix_tasks_priority_created_id", "priority", "created_at", "id"),
++        Index("ix_tasks_assignee_id", "assignee_id"),
++    )
++
+     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+     title: Mapped[str] = mapped_column(String(180), nullable=False)
+     description: Mapped[str] = mapped_column(String(600), nullable=False, default="")
+diff --git a/starter/web/src/App.tsx b/starter/web/src/App.tsx
+index 6e578cd..61ee86a 100644
+--- a/starter/web/src/App.tsx
++++ b/starter/web/src/App.tsx
+@@ -1,9 +1,11 @@
+-import { FormEvent, useMemo, useState } from "react";
++import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useVirtualizer } from "@tanstack/react-virtual";
+ import { fetchStats, fetchTags, fetchTasks, TaskFilters, TaskItem, updateTaskStatus } from "./api";
+ 
+ const EMPTY_FILTERS: TaskFilters = { status: "", priority: "", tag: "", q: "" };
+ const STATUS_OPTIONS: Array<TaskItem["status"]> = ["todo", "in_progress", "blocked", "done"];
++const PAGE_SIZE = 50;
+ 
+ function formatDate(value: string | null): string {
+   if (!value) return "—";
+@@ -14,10 +16,13 @@ export default function App() {
+   const queryClient = useQueryClient();
+   const [draft, setDraft] = useState<TaskFilters>(EMPTY_FILTERS);
+   const [filters, setFilters] = useState<TaskFilters>(EMPTY_FILTERS);
++  const [page, setPage] = useState(1);
++  const tableWrapRef = useRef<HTMLDivElement>(null);
+ 
+   const tasksQuery = useQuery({
+-    queryKey: ["tasks", filters],
+-    queryFn: () => fetchTasks(filters, { page: 1, pageSize: 5000 }),
++    queryKey: ["tasks", filters, page],
++    queryFn: () => fetchTasks(filters, { page, pageSize: PAGE_SIZE }),
++    placeholderData: (previous) => previous,
+   });
+   const statsQuery = useQuery({ queryKey: ["stats"], queryFn: fetchStats });
+   const tagsQuery = useQuery({ queryKey: ["tags"], queryFn: fetchTags });
+@@ -32,19 +37,38 @@ export default function App() {
+   });
+ 
+   const tasks = tasksQuery.data?.items ?? [];
++  const total = tasksQuery.data?.total ?? 0;
++  const totalPages = tasksQuery.data?.total_pages ?? 1;
+   const summary = useMemo(
+-    () => `${tasksQuery.data?.total ?? 0} tasks · ${tasks.length} rows loaded on this page`,
+-    [tasksQuery.data, tasks.length],
++    () => `${total} tasks · page ${page} / ${totalPages} · ${tasks.length} rows on this page`,
++    [total, page, totalPages, tasks.length],
+   );
+ 
++  const rowVirtualizer = useVirtualizer({
++    count: tasks.length,
++    getScrollElement: () => tableWrapRef.current,
++    estimateSize: () => 68,
++    overscan: 6,
++  });
++
++  useEffect(() => {
++    tableWrapRef.current?.scrollTo({ top: 0 });
++  }, [page, filters]);
++
+   function applyFilters(event: FormEvent) {
+     event.preventDefault();
++    setPage(1);
+     setFilters({ ...draft });
+   }
+ 
+   function clearFilters() {
+     setDraft(EMPTY_FILTERS);
+     setFilters(EMPTY_FILTERS);
++    setPage(1);
++  }
++
++  function goToPage(next: number) {
++    setPage(Math.min(totalPages, Math.max(1, next)));
+   }
+ 
+   return (
+@@ -124,60 +148,73 @@ export default function App() {
+           {tasksQuery.isFetching ? <span className="pulse">Refreshing…</span> : null}
+         </div>
+ 
+-        {tasksQuery.isLoading ? <p className="state">Loading tasks…</p> : null}
+         {tasksQuery.isError ? <p className="state error">Could not load tasks.</p> : null}
+ 
+-        {!tasksQuery.isLoading && !tasksQuery.isError ? (
+-          <div className="table-wrap" data-testid="table-wrap">
+-            <table data-testid="task-table">
+-              <thead>
+-                <tr>
+-                  <th>Task</th>
+-                  <th>Status</th>
+-                  <th>Priority</th>
+-                  <th>Assignee</th>
+-                  <th>Tags</th>
+-                  <th>Created</th>
+-                </tr>
+-              </thead>
+-              <tbody>
+-                {tasks.map((task) => (
+-                  <tr key={task.id} data-task-row data-task-id={task.id}>
+-                    <td>
+-                      <div className="task-title">{task.title}</div>
+-                      <div className="task-meta">#{task.id} · due {formatDate(task.due_at)}</div>
+-                    </td>
+-                    <td>
+-                      <select
+-                        aria-label={`status-${task.id}`}
+-                        value={task.status}
+-                        disabled={statusMutation.isPending}
+-                        onChange={(event) =>
+-                          statusMutation.mutate({
+-                            id: task.id,
+-                            status: event.target.value as TaskItem["status"],
+-                          })
+-                        }
+-                      >
+-                        {STATUS_OPTIONS.map((value) => <option key={value} value={value}>{value}</option>)}
+-                      </select>
+-                    </td>
+-                    <td><span className={`pill priority-${task.priority}`}>{task.priority}</span></td>
+-                    <td>{task.assignee?.name ?? "Unassigned"}</td>
+-                    <td>
+-                      <div className="tag-row">
+-                        {task.tags.map((tag) => (
+-                          <span className="tag" key={tag.id} style={{ borderColor: tag.color }}>{tag.name}</span>
+-                        ))}
+-                      </div>
+-                    </td>
+-                    <td>{formatDate(task.created_at)}</td>
+-                  </tr>
+-                ))}
+-              </tbody>
+-            </table>
++        <div className="table-wrap" data-testid="table-wrap" ref={tableWrapRef}>
++          <div className="table-head table-grid" role="row">
++            <span>Task</span>
++            <span>Status</span>
++            <span>Priority</span>
++            <span>Assignee</span>
++            <span>Tags</span>
++            <span>Created</span>
+           </div>
+-        ) : null}
++          {tasksQuery.isLoading ? <p className="state">Loading tasks…</p> : null}
++          <div className="table-body" style={{ height: `${rowVirtualizer.getTotalSize()}px` }}>
++            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
++              const task = tasks[virtualRow.index];
++              if (!task) return null;
++              return (
++                <div
++                  key={task.id}
++                  className="task-row table-grid"
++                  role="row"
++                  data-task-row
++                  data-task-id={task.id}
++                  style={{ height: `${virtualRow.size}px`, transform: `translateY(${virtualRow.start}px)` }}
++                >
++                  <div className="cell-task">
++                    <div className="task-title">{task.title}</div>
++                    <div className="task-meta">#{task.id} · due {formatDate(task.due_at)}</div>
++                  </div>
++                  <div>
++                    <select
++                      aria-label={`status-${task.id}`}
++                      value={task.status}
++                      disabled={statusMutation.isPending}
++                      onChange={(event) =>
++                        statusMutation.mutate({
++                          id: task.id,
++                          status: event.target.value as TaskItem["status"],
++                        })
++                      }
++                    >
++                      {STATUS_OPTIONS.map((value) => <option key={value} value={value}>{value}</option>)}
++                    </select>
++                  </div>
++                  <div><span className={`pill priority-${task.priority}`}>{task.priority}</span></div>
++                  <div className="truncate">{task.assignee?.name ?? "Unassigned"}</div>
++                  <div className="tag-row">
++                    {task.tags.map((tag) => (
++                      <span className="tag" key={tag.id} style={{ borderColor: tag.color }}>{tag.name}</span>
++                    ))}
++                  </div>
++                  <div>{formatDate(task.created_at)}</div>
++                </div>
++              );
++            })}
++          </div>
++        </div>
++
++        <div className="pager">
++          <span data-testid="page-info">Page {page} of {totalPages}</span>
++          <div className="pager-buttons">
++            <button type="button" className="ghost" data-testid="page-first" disabled={page <= 1} onClick={() => goToPage(1)}>First</button>
++            <button type="button" className="ghost" data-testid="page-prev" disabled={page <= 1} onClick={() => goToPage(page - 1)}>Previous</button>
++            <button type="button" data-testid="page-next" disabled={page >= totalPages} onClick={() => goToPage(page + 1)}>Next</button>
++            <button type="button" data-testid="page-last" disabled={page >= totalPages} onClick={() => goToPage(totalPages)}>Last</button>
++          </div>
++        </div>
+       </section>
+     </main>
+   );
+diff --git a/starter/web/src/styles.css b/starter/web/src/styles.css
+index faa426c..e5a0329 100644
+--- a/starter/web/src/styles.css
++++ b/starter/web/src/styles.css
+@@ -25,7 +25,7 @@ h1 { margin: 0; font-size: 38px; line-height: 1.05; letter-spacing: -.03em; }
+ .filter-actions { display: flex; gap: 8px; }
+ button { height: 38px; padding: 0 15px; border: 0; border-radius: 9px; background: #0f172a; color: #fff; font-weight: 650; cursor: pointer; }
+ button.ghost { background: #e2e8f0; color: #334155; }
+-button:disabled { opacity: .55; cursor: wait; }
++button:disabled { opacity: .45; cursor: not-allowed; }
+ 
+ .panel { background: #fff; border: 1px solid #dbe4ee; border-radius: 16px; overflow: hidden; }
+ .panel-head { display: flex; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid #e2e8f0; font-size: 13px; color: #475569; }
+@@ -33,17 +33,17 @@ button:disabled { opacity: .55; cursor: wait; }
+ .pulse { color: #2563eb; }
+ .state { padding: 32px 18px; color: #64748b; }
+ .state.error { color: #b91c1c; }
+-.table-wrap { max-height: 640px; overflow: auto; }
+-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+-th { position: sticky; top: 0; z-index: 1; background: #f8fafc; color: #64748b; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; text-align: left; padding: 10px 12px; border-bottom: 1px solid #e2e8f0; }
+-th:nth-child(1) { width: 34%; }
+-th:nth-child(2) { width: 12%; }
+-th:nth-child(3) { width: 10%; }
+-th:nth-child(4) { width: 14%; }
+-th:nth-child(5) { width: 18%; }
+-th:nth-child(6) { width: 12%; }
+-td { padding: 10px 12px; border-bottom: 1px solid #eef2f6; vertical-align: middle; font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+-td select { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; padding: 0 6px; font-size: 12px; }
++
++.table-wrap { max-height: 612px; overflow: auto; position: relative; }
++.table-grid { display: grid; grid-template-columns: 34% 12% 10% 14% 18% 12%; align-items: center; column-gap: 0; }
++.table-head { position: sticky; top: 0; z-index: 3; height: 42px; background: #f8fafc; color: #64748b; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid #e2e8f0; }
++.table-head span { padding: 0 12px; }
++.table-body { position: relative; width: 100%; }
++.task-row { position: absolute; top: 0; left: 0; width: 100%; border-bottom: 1px solid #eef2f6; font-size: 13px; overflow: hidden; }
++.task-row > div { padding: 0 12px; min-width: 0; overflow: hidden; }
++.cell-task { min-width: 0; }
++.task-row select { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; padding: 0 6px; font-size: 12px; }
++.truncate { white-space: nowrap; text-overflow: ellipsis; }
+ .task-title { font-weight: 650; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+ .task-meta { margin-top: 2px; font-size: 11px; color: #94a3b8; }
+ .pill { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #e2e8f0; }
+@@ -51,5 +51,9 @@ td select { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px; backgro
+ .priority-high { background: #ffedd5; color: #c2410c; }
+ .priority-medium { background: #e0f2fe; color: #0369a1; }
+ .priority-low { background: #dcfce7; color: #15803d; }
+-.tag-row { display: flex; gap: 5px; flex-wrap: wrap; }
++.tag-row { display: flex; gap: 5px; flex-wrap: nowrap; overflow: hidden; }
+ .tag { border-left: 2px solid; padding: 2px 6px; border-radius: 5px; background: #f1f5f9; font-size: 11px; color: #475569; white-space: nowrap; }
++
++.pager { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #475569; }
++.pager-buttons { display: flex; gap: 8px; }
++.pager-buttons button { height: 34px; padding: 0 12px; font-size: 13px; }
