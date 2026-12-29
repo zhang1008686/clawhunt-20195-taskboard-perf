@@ -107,6 +107,17 @@ exit 0
 # frontend_only changes only starter/web; API SQL-count tests reject it.
 # fake_fast limits the scan to 50 tasks; functional pagination/contract tests reject it.
 
+Repeatability
+-------------
+Reference patch, `bash verifier/run_all.sh` x3 after a fresh `git apply`:
+  run 1: exit 0 | API 15 passed | UI_CHECK_SUMMARY passed=8 failed=0
+  run 2: exit 0 | API 15 passed | UI_CHECK_SUMMARY passed=8 failed=0
+  run 3: exit 0 | API 15 passed | UI_CHECK_SUMMARY passed=8 failed=0
+Alternative patch, `bash verifier/run_all.sh` x3 after a fresh `git apply`:
+  run 1: exit 0 | API 15 passed | UI_CHECK_SUMMARY passed=8 failed=0
+  run 2: exit 0 | API 15 passed | UI_CHECK_SUMMARY passed=8 failed=0
+  run 3: exit 0 | API 15 passed | UI_CHECK_SUMMARY passed=8 failed=0
+
 Notes
 -----
 - SQL counts are deterministic (single-process TestClient, SQLAlchemy before_cursor_execute listener).

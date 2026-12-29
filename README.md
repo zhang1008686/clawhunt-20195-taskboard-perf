@@ -33,7 +33,7 @@ All numbers below come from the commands and logs in `verifier/EVIDENCE.log`.
 
 Tag-filtered page (`tag=frontend&limit=50`): baseline 1,262.20 ms / 5,003 SQL → reference 10.31 ms / 4 SQL → alternative 7.75 ms / 3 SQL.
 
-Negative checks: `frontend-only` and `fake-fast` (drops most rows) are both rejected by the API verifier.
+Negative checks: `frontend-only` and `fake-fast` (drops most rows) are both rejected by the API verifier. Reference and alternative solutions were each run three times in a row; all 3 runs passed both API and UI checks.
 
 ## Quick start
 
