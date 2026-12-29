@@ -78,6 +78,7 @@ def main() -> None:
                 }
     finally:
         event.remove(engine, "before_cursor_execute", before_cursor_execute)
+        engine.dispose()
 
     print(json.dumps(results, indent=2, ensure_ascii=False))
 
