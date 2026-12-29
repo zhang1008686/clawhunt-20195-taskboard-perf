@@ -1,0 +1,21 @@
+# local environments and build output
+.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/*.pyc
+
+# runtime data
+starter/api/taskboard.db
+*.sqlite
+*.sqlite3
+
+# node
+**/node_modules/
+starter/web/dist/
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+*.tsbuildinfo

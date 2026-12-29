@@ -1,0 +1,11 @@
+{
+  "name": "taskboard-verifier-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node ui_check.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.49.1"
+  }
+}
