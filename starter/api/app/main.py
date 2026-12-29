@@ -7,8 +7,8 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session, selectinload
 
 from app.cursor import decode_cursor, encode_cursor
 from app.database import get_db, init_db
@@ -44,24 +44,17 @@ def _validate_enum(name: str, value: str | None, allowed: list[str]) -> None:
         raise HTTPException(status_code=422, detail=f"invalid {name}: {value}")
 
 
-def _filter_and_sort(tasks: list[Task], status: str | None, priority: str | None, tag: str | None, q: str | None) -> list[Task]:
-    rows = list(tasks)
+def _conditions(status: str | None, priority: str | None, tag: str | None, q: str | None):
+    conditions = []
     if status is not None:
-        rows = [task for task in rows if task.status == status]
+        conditions.append(Task.status == status)
     if priority is not None:
-        rows = [task for task in rows if task.priority == priority]
+        conditions.append(Task.priority == priority)
     if tag is not None:
-        needle = tag.lower()
-        rows = [task for task in rows if any(item.name.lower() == needle for item in task.tags)]
+        conditions.append(Task.tags.any(Tag.name == tag))
     if q:
-        needle = q.lower()
-        rows = [
-            task
-            for task in rows
-            if needle in task.title.lower() or needle in (task.description or "").lower()
-        ]
-    rows.sort(key=lambda task: (task.created_at, task.id), reverse=True)
-    return rows
+        conditions.append(or_(Task.title.ilike(f"%{q}%"), Task.description.ilike(f"%{q}%")))
+    return conditions
 
 
 @app.get("/api/healthz")
@@ -84,28 +77,36 @@ def list_tasks(
     _validate_enum("status", status, STATUSES)
     _validate_enum("priority", priority, PRIORITIES)
     size = limit if limit is not None else page_size
+    conditions = _conditions(status, priority, tag, q)
+    total = db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
 
-    # Deliberate starter behaviour: read every row into memory and do the
-    # filtering, sorting and counting in Python instead of in SQL.
-    all_tasks = db.scalars(select(Task)).all()
-    rows = _filter_and_sort(all_tasks, status, priority, tag, q)
-    total = len(rows)
-
+    query_conditions = list(conditions)
     if cursor is not None:
         try:
             cursor_created, cursor_id = decode_cursor(cursor)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="invalid cursor") from exc
-        rows = [
-            task
-            for task in rows
-            if (task.created_at, task.id) < (cursor_created, cursor_id)
-        ]
+        query_conditions.append(
+            or_(
+                Task.created_at < cursor_created,
+                and_(Task.created_at == cursor_created, Task.id < cursor_id),
+            )
+        )
+        offset = 0
+    else:
+        offset = (page - 1) * size
 
-    start = (page - 1) * size
-    page_rows = rows[start : start + size]
+    statement = (
+        select(Task)
+        .where(*query_conditions)
+        .options(selectinload(Task.assignee), selectinload(Task.tags))
+        .order_by(Task.created_at.desc(), Task.id.desc())
+        .offset(offset)
+        .limit(size)
+    )
+    page_rows = list(db.scalars(statement).all())
     items = [serialize_task(task) for task in page_rows]
-    has_more = start + len(page_rows) < total
+    has_more = len(page_rows) == size and (offset + len(page_rows) < total)
     total_pages = max(1, math.ceil(total / size))
 
     return {
@@ -121,7 +122,12 @@ def list_tasks(
 
 @app.get("/api/tasks/{task_id}")
 def get_task(task_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    task = db.get(Task, task_id)
+    statement = (
+        select(Task)
+        .where(Task.id == task_id)
+        .options(selectinload(Task.assignee), selectinload(Task.tags))
+    )
+    task = db.scalar(statement)
     if task is None:
         raise HTTPException(status_code=404, detail="task not found")
     return serialize_task(task)
@@ -143,13 +149,19 @@ def update_status(task_id: int, payload: StatusUpdate, db: Session = Depends(get
 
 @app.get("/api/stats")
 def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = db.scalars(select(Task)).all()
     by_status = {name: 0 for name in STATUSES}
     by_priority = {name: 0 for name in PRIORITIES}
-    for task in rows:
-        by_status[task.status] = by_status.get(task.status, 0) + 1
-        by_priority[task.priority] = by_priority.get(task.priority, 0) + 1
-    return {"total": len(rows), "by_status": by_status, "by_priority": by_priority}
+    status_rows = db.execute(select(Task.status, func.count()).group_by(Task.status)).all()
+    priority_rows = db.execute(select(Task.priority, func.count()).group_by(Task.priority)).all()
+    for name, count in status_rows:
+        by_status[name] = count
+    for name, count in priority_rows:
+        by_priority[name] = count
+    return {
+        "total": sum(by_status.values()),
+        "by_status": by_status,
+        "by_priority": by_priority,
+    }
 
 
 @app.get("/api/tags")

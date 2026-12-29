@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Table, Column
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Table, Column
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -12,6 +12,7 @@ task_tags = Table(
     Base.metadata,
     Column("task_id", Integer, ForeignKey("tasks.id", ondelete="CASCADE"), primary_key=True),
     Column("tag_id", Integer, ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True),
+    Index("ix_task_tags_tag_id_task_id", "tag_id", "task_id"),
 )
 
 
@@ -31,6 +32,13 @@ class Tag(Base):
 
 class Task(Base):
     __tablename__ = "tasks"
+    __table_args__ = (
+        Index("ix_tasks_created_id", "created_at", "id"),
+        Index("ix_tasks_status_created_id", "status", "created_at", "id"),
+        Index("ix_tasks_priority_created_id", "priority", "created_at", "id"),
+        Index("ix_tasks_assignee_id", "assignee_id"),
+    )
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     title: Mapped[str] = mapped_column(String(180), nullable=False)
     description: Mapped[str] = mapped_column(String(600), nullable=False, default="")
